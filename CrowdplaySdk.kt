@@ -1,19 +1,29 @@
 package com.crowdplay
 
 import android.app.Activity
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Parcelable
+import android.view.View
+import android.view.ViewTreeObserver
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.google.firebase.messaging.RemoteMessage
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.android.FlutterFragment
+import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineCache
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.FlutterPlugin.FlutterPluginBinding
+import io.flutter.embedding.engine.plugins.activity.ActivityAware
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
+import io.flutter.embedding.engine.renderer.FlutterUiDisplayListener
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMethodCodec
@@ -61,6 +71,7 @@ fun Bundle.toMap(): Map<String, Any?> {
 
 class CrowdplaySdk :
     FlutterPlugin,
+    ActivityAware,
     MethodChannel.MethodCallHandler {
 
     private var apiKey = ""
@@ -79,6 +90,23 @@ class CrowdplaySdk :
     private var childActivityId: Int = 37489
     private var cachedFragment: FlutterFragment? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var flutterActivity: Activity? = null
+    private var dartVisibilityReady = false
+    private var lastReportedVisibility: Boolean? = null
+
+    private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener { reportVisibility() }
+    private val visibleRect = Rect()
+    private val activityLifecycleObserver = LifecycleEventObserver { _, _ -> reportVisibility() }
+    private val flutterUiListener = object : FlutterUiDisplayListener {
+        // Let FlutterView update its first-frame flag before sampling visibility.
+        override fun onFlutterUiDisplayed() {
+            mainHandler.post { reportVisibility() }
+        }
+
+        override fun onFlutterUiNoLongerDisplayed() {
+            mainHandler.post { reportVisibility() }
+        }
+    }
 
     var showVenueNextWalletHandler: (() -> Unit)? = null
     var onAuthStateChanged: ((CrowdPlayAuthState) -> Unit)? = null
@@ -135,6 +163,7 @@ class CrowdplaySdk :
      * process death without duplicating the setup.
      */
     private fun buildAndCacheEngine(context: android.content.Context) {
+        flutterEngine?.renderer?.removeIsDisplayingFlutterUiListener(flutterUiListener)
         val engine = FlutterEngine(context)
         GeneratedPluginRegistrant.registerWith(engine)
         engine.plugins.add(this)
@@ -146,6 +175,7 @@ class CrowdplaySdk :
         channel!!.resizeChannelBuffer(10)
         FlutterEngineCache.getInstance().put(ENGINE_CACHE_KEY, engine)
         flutterEngine = engine
+        engine.renderer.addIsDisplayingFlutterUiListener(flutterUiListener)
     }
 
     /**
@@ -246,6 +276,29 @@ class CrowdplaySdk :
         cachedFragment = null
     }
 
+    private fun reportVisibility() {
+        if (!dartVisibilityReady) return
+        val activity = flutterActivity
+        val view = when (activity) {
+            null -> null
+
+            is FlutterActivity -> activity.findViewById<View>(FlutterActivity.FLUTTER_VIEW_ID)
+
+            else ->
+                cachedFragment?.view
+                    ?: activity.findViewById<View>(FlutterFragment.FLUTTER_VIEW_ID)
+        } as? FlutterView
+        val activityStarted = (activity as? LifecycleOwner)?.lifecycle?.currentState
+            ?.isAtLeast(Lifecycle.State.STARTED) != false
+        val visible = view != null && activityStarted &&
+            view.isAttachedToWindow && view.isShown && view.windowVisibility == View.VISIBLE &&
+            view.attachedFlutterEngine === flutterEngine && view.hasRenderedFirstFrame() &&
+            view.getGlobalVisibleRect(visibleRect)
+        if (visible == lastReportedVisibility) return
+        lastReportedVisibility = visible
+        channel?.invokeMethod("cpVisibilityChanged", visible)
+    }
+
     fun handleNotificationActivation(bundle: Bundle?): Boolean {
         if (channel == null ||
             bundle == null || bundle.getString("source") != "crowdplay"
@@ -281,6 +334,13 @@ class CrowdplaySdk :
         when (call.method) {
             "initialization" -> {
                 result.success(apiKey)
+            }
+
+            "cpVisibilityReady" -> {
+                dartVisibilityReady = true
+                lastReportedVisibility = null
+                result.success(null)
+                reportVisibility()
             }
 
             "CLOSE_CROWDPLAY" -> {
@@ -376,6 +436,8 @@ class CrowdplaySdk :
     }
 
     override fun onAttachedToEngine(binding: FlutterPluginBinding) {
+        dartVisibilityReady = false
+        lastReportedVisibility = null
         val messenger = binding.binaryMessenger
         channel = MethodChannel(
             messenger,
@@ -386,6 +448,9 @@ class CrowdplaySdk :
     }
 
     override fun onDetachedFromEngine(binding: FlutterPluginBinding) {
+        onDetachedFromActivity()
+        flutterEngine?.renderer?.removeIsDisplayingFlutterUiListener(flutterUiListener)
+        dartVisibilityReady = false
         if (channel != null) {
             channel!!.setMethodCallHandler(null)
         }
@@ -394,6 +459,29 @@ class CrowdplaySdk :
         // already stale: clear it rather than leave a dead code on screen.
         onLoyaltyCodeChanged?.invoke(null, null)
     }
+
+    override fun onAttachedToActivity(binding: ActivityPluginBinding) {
+        val activity = binding.activity
+        flutterActivity = activity
+        val observer = activity.window.decorView.viewTreeObserver
+        observer.addOnGlobalLayoutListener(layoutListener)
+        (activity as? LifecycleOwner)?.lifecycle?.addObserver(activityLifecycleObserver)
+        reportVisibility()
+    }
+
+    override fun onDetachedFromActivity() {
+        val activity = flutterActivity ?: return
+        flutterActivity = null
+        val observer = activity.window.decorView.viewTreeObserver
+        observer.removeOnGlobalLayoutListener(layoutListener)
+        (activity as? LifecycleOwner)?.lifecycle?.removeObserver(activityLifecycleObserver)
+        reportVisibility()
+    }
+
+    override fun onDetachedFromActivityForConfigChanges() = onDetachedFromActivity()
+
+    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) =
+        onAttachedToActivity(binding)
 
     fun setAuthToken(authToken: String, provider: String): CompletableFuture<CrowdPlayAuthResult> {
         this.authToken["provider"] = provider
@@ -595,6 +683,8 @@ data class CrowdPlayAuthResult(
     val errorCode: String? = null
 )
 
+// These public enum names also match the auth values sent by Dart.
+@Suppress("ktlint:standard:enum-entry-name-case")
 enum class CrowdPlayAuthState {
     loggedIn,
     loggedOut,
