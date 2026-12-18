@@ -1,11 +1,4 @@
 {
-  "revision": "1b1c5f55cfd2d15f15c5e2d3c59e9117b26a4c78",
-  "build_number": 10067,
-  "version": "2.10067",
-  "maven_sha256": "770aec05be69d25e5425ec4154498c0a97936906cba22bfcc4754879c9ac39a5",
-  "example_sha256": "2d00873f7d6fbb3ad1369225e6177991c89f0b6b0f5402b47573b674c33c0e30",
-  "shorebird_app_id": "ac772a71-055f-40fc-a80e-f412588ca280",
-  "example_app_id": "5130212f-1773-4bcf-9158-0d6c4bd15986",
-  "platform": "android",
-  "payload_sha256": "a566b45784a3cd4f5d27e7be91a7c8b22409014a035a7afe5d969f72ba508210"
+  "version": "2.10180",
+  "release_sha256": "b82a1a7c9d014aef6506b8bbc7c94b05adc98ac3a0a9d14a52b0f9c4c37fe43e"
 }
